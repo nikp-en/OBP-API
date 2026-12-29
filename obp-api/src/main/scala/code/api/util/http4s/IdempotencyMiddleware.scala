@@ -41,7 +41,7 @@ import org.typelevel.ci.CIString
 import redis.clients.jedis.Jedis
 
 import java.security.MessageDigest
-import java.util.Base64
+import java.util.{Base64, UUID}
 
 /**
  * Idempotency middleware for http4s mutating requests.
@@ -73,8 +73,20 @@ import java.util.Base64
  * tier serves the path -- a malformed header is a client error no matter where it resolves.
  *
  * Storage: Redis via the existing JedisPool.  Two keys per request:
- *   - idem:lock:<scope>:<key> → "1" (60s TTL, set with NX)
+ *   - idem:lock:<scope>:<key> → the owner token of the request holding it (60s TTL, set with NX)
  *   - idem:resp:<scope>:<key> → JSON envelope (24h TTL)
+ *
+ * Lock ownership: each request writes a random owner token into the lock. It releases the lock
+ * with one Lua script that deletes the key only while it still holds that token. A plain DEL is
+ * not safe. A request that runs longer than the lock's TTL loses the lock, and a retry can then
+ * take it. A plain DEL from the slow request would remove the retry's lock, so a third copy of
+ * the request could run alongside the retry.
+ *
+ * Second read under the lock: the first read of the response key and the lock attempt are two
+ * separate Redis calls. In between, the original request can store its response and release
+ * its lock. A retry that took the lock then would run the operation again, so it reads the
+ * response key once more after taking the lock. If the response is there, the retry gives the
+ * lock back and answers from it.
  *
  * Resilience: any Redis error is logged and the request is allowed to proceed
  * unchanged — the middleware never blocks traffic on cache outages.
@@ -130,7 +142,14 @@ object IdempotencyMiddleware extends MdcLoggable {
    * Wrap routes so that mutating requests carrying an Idempotency-Key header
    * are deduplicated.
    */
-  def apply(routes: HttpRoutes[IO]): HttpRoutes[IO] =
+  def apply(routes: HttpRoutes[IO]): HttpRoutes[IO] = withLockRaceHook(routes, IO.unit)
+
+  /**
+   * The same middleware with an action that runs after the first read of the response key and
+   * before the lock attempt. Production passes IO.unit. A test uses it to store a response in that
+   * gap, which reproduces the race between the two calls without depending on thread timing.
+   */
+  private[http4s] def withLockRaceHook(routes: HttpRoutes[IO], afterFirstRead: IO[Unit]): HttpRoutes[IO] =
     Kleisli[HttpF, Request[IO], Response[IO]] { req =>
       val keyOpt = req.headers.get(IdempotencyKeyHeader).map(_.head.value)
 
@@ -173,7 +192,7 @@ object IdempotencyMiddleware extends MdcLoggable {
           // Idempotency-Key and 404 with one, because the first tree it passed through swallowed
           // the miss. So the middleware could only ever be installed on the last link. Preserving
           // the miss is what makes it safe to install on all of them.
-          OptionT(handle(req, routes, responseKey, lockKey, bodyHash))
+          OptionT(handle(req, routes, responseKey, lockKey, bodyHash, afterFirstRead))
         }
       }
     }
@@ -183,34 +202,30 @@ object IdempotencyMiddleware extends MdcLoggable {
     routes: HttpRoutes[IO],
     responseKey: String,
     lockKey: String,
-    requestBodyHash: String
+    requestBodyHash: String,
+    afterFirstRead: IO[Unit]
   ): IO[Option[Response[IO]]] = {
     IO.blocking(readResponseKey(responseKey)).attempt.flatMap {
       case Right(Some(envelope)) =>
-        if (envelope.requestBodyHash == requestBodyHash) {
-          IO.pure(Some(rebuildResponse(envelope, replay = true)))
-        } else {
-          conflictResponse(
-            "Idempotency-Key replayed with a different request body. " +
-            "Use a fresh key for a different request."
-          ).map(Some(_))
-        }
+        answerFromStored(envelope, requestBodyHash).map(Some(_))
 
       case Right(None) =>
-        IO.blocking(tryAcquireLock(lockKey)).attempt.flatMap {
+        // A new token for every request, so that each request can release its own lock only.
+        val ownerToken = UUID.randomUUID().toString
+        (afterFirstRead *> IO.blocking(tryAcquireLock(lockKey, ownerToken))).attempt.flatMap {
           case Right(true) =>
-            // guaranteeCase, because runAndCache releases the lock only on the paths where it
-            // completes normally. ResourceDocMiddleware wraps every endpoint in
+            // guaranteeCase, because the paths below release the lock only where they complete
+            // normally. ResourceDocMiddleware wraps every endpoint in
             // `timeoutTo(endpointTimeoutMs, ...)`, which CANCELS the fiber holding this lock --
             // so a slow POST answered 504 used to leave idem:lock:<scope>:<key> in Redis for its
             // full 60s TTL, and the client doing the right thing (retrying with the same key)
             // was told "409 Idempotent operation already in flight" for up to a minute although
             // nothing was in flight. Releasing on cancellation and on an error raised out of
-            // routes.run gives the retry the 5xx branch below was written to guarantee. Deleting
-            // a key runAndCache has already deleted is a no-op, so the paths cannot conflict.
-            runAndCache(req, routes, responseKey, lockKey, requestBodyHash).guaranteeCase {
+            // routes.run gives the retry the 5xx branch below was written to guarantee. A second
+            // release does nothing, because the lock no longer holds this request's token.
+            runIfStillUnanswered(req, routes, responseKey, lockKey, ownerToken, requestBodyHash).guaranteeCase {
               case Outcome.Succeeded(_) => IO.unit
-              case _ => IO.blocking(deleteKey(lockKey)).attempt.void
+              case _ => IO.blocking(releaseLock(lockKey, ownerToken)).attempt.void
             }
           case Right(false) =>
             conflictResponse(
@@ -227,18 +242,54 @@ object IdempotencyMiddleware extends MdcLoggable {
     }
   }
 
+  /** Answer from a stored response: replay it when the body matches, refuse with 409 when not. */
+  private def answerFromStored(envelope: Envelope, requestBodyHash: String): IO[Response[IO]] =
+    if (envelope.requestBodyHash == requestBodyHash) IO.pure(rebuildResponse(envelope, replay = true))
+    else conflictResponse(
+      "Idempotency-Key replayed with a different request body. " +
+      "Use a fresh key for a different request."
+    )
+
+  /**
+   * Runs with the lock held. It reads the response key again before it runs the routes, because
+   * the original request may have stored its response and released its lock after the first read.
+   * The lock cannot tell this request that the operation has already run, and the response key can.
+   *
+   * If this read fails, the request still holds the lock, so it runs the routes as it would have
+   * without the second read.
+   */
+  private def runIfStillUnanswered(
+    req: Request[IO],
+    routes: HttpRoutes[IO],
+    responseKey: String,
+    lockKey: String,
+    ownerToken: String,
+    requestBodyHash: String
+  ): IO[Option[Response[IO]]] =
+    IO.blocking(readResponseKey(responseKey)).attempt.flatMap {
+      case Right(Some(envelope)) =>
+        IO.blocking(releaseLock(lockKey, ownerToken)).attempt *>
+          answerFromStored(envelope, requestBodyHash).map(Some(_))
+      case Right(None) =>
+        runAndCache(req, routes, responseKey, lockKey, ownerToken, requestBodyHash)
+      case Left(t) =>
+        logger.warn(s"Idempotency cache unavailable after taking the lock (Redis): ${t.getMessage}")
+        runAndCache(req, routes, responseKey, lockKey, ownerToken, requestBodyHash)
+    }
+
   private def runAndCache(
     req: Request[IO],
     routes: HttpRoutes[IO],
     responseKey: String,
     lockKey: String,
+    ownerToken: String,
     requestBodyHash: String
   ): IO[Option[Response[IO]]] = {
     runRoutes(req, routes).flatMap {
       // The lock was taken before the routes ran, so a miss has to give it back -- otherwise a
       // path this tree does not serve would hold the key locked for its full 60s TTL and a
       // genuine request carrying that key would be refused with 409.
-      case None => IO.blocking(deleteKey(lockKey)).attempt.as(None)
+      case None => IO.blocking(releaseLock(lockKey, ownerToken)).attempt.as(None)
       case Some(resp) =>
         // Drain body so we can both cache and re-emit it.
         resp.body.compile.toVector.flatMap { vec =>
@@ -248,7 +299,7 @@ object IdempotencyMiddleware extends MdcLoggable {
           val storeOrReleaseLock: IO[Unit] =
             if (resp.status.code >= 500) {
               // Don't cache transient failures; release the lock so client can retry.
-              IO.blocking(deleteKey(lockKey)).attempt.map(_ => ())
+              IO.blocking(releaseLock(lockKey, ownerToken)).attempt.map(_ => ())
             } else {
               val envelope = Envelope(
                 status          = resp.status.code,
@@ -258,7 +309,7 @@ object IdempotencyMiddleware extends MdcLoggable {
               )
               IO.blocking {
                 writeResponseKey(responseKey, envelope)
-                deleteKey(lockKey)
+                releaseLock(lockKey, ownerToken)
               }.attempt.map { e =>
                 e.left.foreach(t =>
                   logger.warn(s"Failed to cache idempotent response: ${t.getMessage}")
@@ -443,14 +494,29 @@ object IdempotencyMiddleware extends MdcLoggable {
   /**
    * Atomic SET NX EX: acquire the lock and set its TTL in one command. Unlike setnx + a separate
    * expire, there is no window in which the key exists without a TTL, so a crash mid-acquire can
-   * never orphan the lock and permanently block retries of that idempotency key.
+   * never orphan the lock and permanently block retries of that idempotency key. The value is
+   * the owner token that releaseLock compares before it deletes.
    */
-  private def tryAcquireLock(key: String): Boolean =
-    Redis.setNxEx(key, "1", LockTtlSeconds)
+  private def tryAcquireLock(key: String, ownerToken: String): Boolean =
+    Redis.setNxEx(key, ownerToken, LockTtlSeconds)
 
-  private def deleteKey(key: String): Unit =
+  /**
+   * Deletes KEYS[1] only while it holds ARGV[1]. Redis runs a script as one step, so no other
+   * request can take the lock between the compare and the delete.
+   */
+  private val ReleaseLockScript: String =
+    """if redis.call('GET', KEYS[1]) == ARGV[1] then
+      |  return redis.call('DEL', KEYS[1])
+      |end
+      |return 0""".stripMargin
+
+  /**
+   * Releases the lock only if it still holds this request's token. When the lock expired and
+   * another request took it, that request's lock stays in place.
+   */
+  private def releaseLock(key: String, ownerToken: String): Unit =
     withJedis { j =>
-      j.del(key)
+      j.eval(ReleaseLockScript, java.util.Collections.singletonList(key), java.util.Collections.singletonList(ownerToken))
       ()
     }
 }
